@@ -1,0 +1,24 @@
+{
+  "name": "kysira",
+  "owner": {
+    "name": "Kysira Corporation",
+    "url": "https://kysira.ai"
+  },
+  "metadata": {
+    "description": "Kysira agent skills for Argus."
+  },
+  "plugins": [
+    {
+      "name": "kysira",
+      "source": {
+        "source": "archive",
+        "url": "https://docs.kysira.ai/skills/downloads/kysira-plugin.zip",
+        "sha256": "eb119fa7e38a38387675d784a6c58198cdd9aba116f075091d5f3b55a218bd7f"
+      },
+      "description": "Install Argus on GCP (plan + confirm) and read-only insights from its decision logs.",
+      "version": "0.1.0",
+      "category": "security",
+      "homepage": "https://docs.kysira.ai/skills/"
+    }
+  ]
+}

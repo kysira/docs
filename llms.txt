@@ -1,0 +1,24 @@
+# Kysira Docs
+
+> Kysira WAF — deployment, integration, and API reference for AI-powered request inspection
+
+## Agent skills
+
+- [argus-insights](https://docs.kysira.ai/skills/argus-insights/SKILL.md): Pull and summarise Kysira Argus decision logs from Google Cloud Logging for one environment/app — top attack signals, blocked vs allowed (or would-have-blocked in shadow mode), scoring latency, degraded/fail-open events, and notable paths. Read-only. Use when the user asks what Argus is seeing, how it is performing, whether it is ready to go active, or wants an attack/traffic summary for a GCP environment.
+- [argus-install](https://docs.kysira.ai/skills/argus-install/SKILL.md): Install Kysira Argus (the AI request-inspection WAF) on Google Cloud, next to a Cloud Run app that sits behind an external Application Load Balancer. Runs preflight checks, shows a plan and waits for explicit confirmation, deploys kysira-inference and kysira-ext-proc, attaches the Service Extension in shadow mode, smoke-tests it and prints rollback steps. Use when the user wants to install, set up, deploy or add Argus / Kysira to a GCP environment.
+- [Downloads and install instructions](https://docs.kysira.ai/skills/)
+
+## Docs
+
+- [API reference](https://docs.kysira.ai/api-reference/)
+- [Client Deployment Guide](https://docs.kysira.ai/client-deployment/)
+- [GCP Cloud Run deployment (Service Extensions)](https://docs.kysira.ai/deployment-gcp/)
+- [Kubernetes deployment](https://docs.kysira.ai/deployment-kubernetes/)
+- [Deployment](https://docs.kysira.ai/deployment/)
+- [Detection Architecture](https://docs.kysira.ai/detection-architecture/)
+- [Argus Documentation](https://docs.kysira.ai/)
+- [Licensing](https://docs.kysira.ai/licensing/)
+- [Observability — Prometheus, Grafana, Datadog, and GCP Cloud Monitoring](https://docs.kysira.ai/observability/)
+- [Quickstart](https://docs.kysira.ai/quickstart/)
+- [Releases](https://docs.kysira.ai/releases/)
+- [Troubleshooting](https://docs.kysira.ai/troubleshooting/)
