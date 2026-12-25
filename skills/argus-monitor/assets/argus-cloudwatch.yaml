@@ -1,0 +1,202 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Kysira Argus monitoring for CloudWatch - metric filters on Argus's existing log group, alarms and a
+  dashboard. Reads logs only; it does not touch the Argus gateway, your load balancer or your app.
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: default
+    AllowedPattern: "[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?"
+    Description: Label used in the dashboard, alarm and metric-namespace names
+  LogGroupName:
+    Type: String
+    Default: /ecs/kysira-gateway
+    Description: Log group Argus writes to (must exist)
+  LogFormat:
+    Type: String
+    Default: json
+    AllowedValues: [json, text]
+    Description: json = kysira-ext-proc (ECS gateway, Envoy on EC2); text = kysira-nginx-auth-adapter
+  EcsCluster:
+    Type: String
+    Default: ""
+    Description: Optional. With EcsService, adds gateway CPU and memory
+  EcsService:
+    Type: String
+    Default: ""
+  LoadBalancer:
+    Type: String
+    Default: ""
+    Description: Optional, e.g. app/prod-alb/50dc6c495c0c9188. With TargetGroup, adds end-to-end response time and healthy targets
+  TargetGroup:
+    Type: String
+    Default: ""
+    Description: Optional, e.g. targetgroup/kysira-gw/73e2d6bc24d8a067
+  AlarmTopicArn:
+    Type: String
+    Default: ""
+    Description: Optional SNS topic that alarms notify. Without it the alarms only change state
+  UnscoredThreshold:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: Alarm when this many unscored-traffic events are logged in 5 minutes, twice in a row
+  NoDecisionPeriods:
+    Type: Number
+    Default: 6
+    MinValue: 0
+    MaxValue: 288
+    Description: Alarm after this many 5-minute periods with no decision at all (0 = no such alarm, for sites with long quiet spells)
+  LatencyP95Ms:
+    Type: Number
+    Default: 400
+    MinValue: 1
+    Description: Alarm when p95 scoring latency stays above this for 15 minutes (json logs only)
+
+Conditions:
+  Json: !Equals [!Ref LogFormat, json]
+  HasTopic: !Not [!Equals [!Ref AlarmTopicArn, ""]]
+  HasSilence: !Not [!Equals [!Ref NoDecisionPeriods, 0]]
+  HasEcs: !And [!Not [!Equals [!Ref EcsCluster, ""]], !Not [!Equals [!Ref EcsService, ""]]]
+  HasAlb: !And [!Not [!Equals [!Ref LoadBalancer, ""]], !Not [!Equals [!Ref TargetGroup, ""]]]
+
+Resources:
+  Decisions:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: !If [Json, '{ $.message = "decision" }', '"score=" "action=" "detector="']
+      MetricTransformations:
+        - {MetricNamespace: !Sub "Kysira/Argus/${EnvName}", MetricName: Decisions, MetricValue: "1", DefaultValue: 0, Unit: Count}
+  WouldBlock:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: !If [Json, '{ $.action = "shadow_kill" }', '"action=shadow_kill"']
+      MetricTransformations:
+        - {MetricNamespace: !Sub "Kysira/Argus/${EnvName}", MetricName: WouldBlock, MetricValue: "1", DefaultValue: 0, Unit: Count}
+  Blocked:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: !If [Json, '{ $.action = "active_kill" }', '"action=active_kill"']
+      MetricTransformations:
+        - {MetricNamespace: !Sub "Kysira/Argus/${EnvName}", MetricName: Blocked, MetricValue: "1", DefaultValue: 0, Unit: Count}
+  # Every way a request can pass without being scored. Some of these lines are rate-limited by
+  # ext-proc, so the number is "events", not "requests".
+  Unscored:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: !If
+        - Json
+        - '{ ($.message = "inference error") || ($.message = "inference circuit open*") || ($.message = "inference overloaded*") || ($.message = "shadow scoring queue full*") }'
+        - '"inference error (failing open)"'
+      MetricTransformations:
+        - {MetricNamespace: !Sub "Kysira/Argus/${EnvName}", MetricName: UnscoredEvents, MetricValue: "1", DefaultValue: 0, Unit: Count}
+  Degraded:
+    Type: AWS::Logs::MetricFilter
+    Condition: Json
+    Properties:
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: '{ $.degraded IS TRUE }'
+      MetricTransformations:
+        - {MetricNamespace: !Sub "Kysira/Argus/${EnvName}", MetricName: Degraded, MetricValue: "1", DefaultValue: 0, Unit: Count}
+  Latency:
+    Type: AWS::Logs::MetricFilter
+    Condition: Json
+    Properties:
+      LogGroupName: !Ref LogGroupName
+      FilterPattern: '{ ($.message = "decision") && ($.latency_ms = *) }'
+      MetricTransformations:
+        - {MetricNamespace: !Sub "Kysira/Argus/${EnvName}", MetricName: ScoringLatency, MetricValue: "$.latency_ms", Unit: Milliseconds}
+
+  UnscoredAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "kysira-argus-${EnvName}-unscored-traffic"
+      AlarmDescription: Argus is failing open - requests are reaching the app without being scored. Check the inference container.
+      Namespace: !Sub "Kysira/Argus/${EnvName}"
+      MetricName: UnscoredEvents
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Ref UnscoredThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+      OKActions: !If [HasTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+  SilenceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasSilence
+    Properties:
+      AlarmName: !Sub "kysira-argus-${EnvName}-no-decisions"
+      AlarmDescription: Argus has logged no decisions. Traffic is bypassing it, the proxy cannot reach it, or the site is idle.
+      Namespace: !Sub "Kysira/Argus/${EnvName}"
+      MetricName: Decisions
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: !Ref NoDecisionPeriods
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: !If [HasTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+      OKActions: !If [HasTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+  LatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Json
+    Properties:
+      AlarmName: !Sub "kysira-argus-${EnvName}-slow-scoring"
+      AlarmDescription: p95 scoring latency is close to the timeout after which requests pass unscored. Inference needs capacity.
+      Namespace: !Sub "Kysira/Argus/${EnvName}"
+      MetricName: ScoringLatency
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: !Ref LatencyP95Ms
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+      OKActions: !If [HasTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "kysira-argus-${EnvName}"
+      DashboardBody: !Sub
+        - |
+          {"start": "-PT24H", "widgets": [
+            {"type": "metric", "x": 0, "y": 0, "width": 6, "height": 4, "properties": {"title": "Requests scored", "view": "singleValue", "setPeriodToTimeRange": true, "stat": "Sum", "region": "${AWS::Region}", "metrics": [["Kysira/Argus/${EnvName}", "Decisions"]]}},
+            {"type": "metric", "x": 6, "y": 0, "width": 6, "height": 4, "properties": {"title": "Would block (shadow mode)", "view": "singleValue", "setPeriodToTimeRange": true, "stat": "Sum", "region": "${AWS::Region}", "metrics": [["Kysira/Argus/${EnvName}", "WouldBlock"]]}},
+            {"type": "metric", "x": 12, "y": 0, "width": 6, "height": 4, "properties": {"title": "Blocked (active mode)", "view": "singleValue", "setPeriodToTimeRange": true, "stat": "Sum", "region": "${AWS::Region}", "metrics": [["Kysira/Argus/${EnvName}", "Blocked"]]}},
+            {"type": "metric", "x": 18, "y": 0, "width": 6, "height": 4, "properties": {"title": "Unscored-traffic events (should be 0)", "view": "singleValue", "setPeriodToTimeRange": true, "stat": "Sum", "region": "${AWS::Region}", "metrics": [["Kysira/Argus/${EnvName}", "UnscoredEvents"]]}},
+            {"type": "metric", "x": 0, "y": 4, "width": 12, "height": 6, "properties": {"title": "Flagged requests", "view": "timeSeries", "stat": "Sum", "period": 300, "region": "${AWS::Region}", "yAxis": {"left": {"min": 0}}, "metrics": [["Kysira/Argus/${EnvName}", "WouldBlock"], [".", "Blocked"]]}},
+            {"type": "metric", "x": 12, "y": 4, "width": 12, "height": 6, "properties": {"title": "Requests scored", "view": "timeSeries", "stat": "Sum", "period": 300, "region": "${AWS::Region}", "yAxis": {"left": {"min": 0}}, "metrics": [["Kysira/Argus/${EnvName}", "Decisions"]]}},
+            ${JsonWidgets}${EcsWidgets}${AlbWidgets}
+            {"type": "log", "x": 0, "y": 28, "width": 12, "height": 7, "properties": {"title": "Top detectors", "view": "table", "region": "${AWS::Region}", "query": "SOURCE '${LogGroupName}' | ${Parse}filter action in ['shadow_kill', 'active_kill'] | stats count(*) as hits by detector, action | sort hits desc | limit 15"}},
+            {"type": "log", "x": 12, "y": 28, "width": 12, "height": 7, "properties": {"title": "Most-flagged paths", "view": "table", "region": "${AWS::Region}", "query": "SOURCE '${LogGroupName}' | ${Parse}filter action in ['shadow_kill', 'active_kill'] | stats count(*) as hits by path | sort hits desc | limit 15"}},
+            {"type": "log", "x": 0, "y": 35, "width": 24, "height": 6, "properties": {"title": "Latest unscored-traffic events", "view": "table", "region": "${AWS::Region}", "query": "SOURCE '${LogGroupName}' | filter @message like 'inference error' or @message like 'inference circuit open' or @message like 'inference overloaded' or @message like 'shadow scoring queue full' | fields @timestamp, @message | sort @timestamp desc | limit 20"}}
+          ]}
+        - Parse: !If [Json, "", "parse @message 'score=* action=* latency=* path=* detector=* reason=*' as score, action, latency, path, detector, reason | "]
+          JsonWidgets: !If
+            - Json
+            - !Sub |-
+              {"type": "metric", "x": 0, "y": 10, "width": 12, "height": 6, "properties": {"title": "Scoring latency (ms, ext-proc waiting on inference)", "view": "timeSeries", "period": 300, "region": "${AWS::Region}", "yAxis": {"left": {"min": 0}}, "metrics": [["Kysira/Argus/${EnvName}", "ScoringLatency", {"stat": "p50", "label": "p50"}], ["...", {"stat": "p95", "label": "p95"}], ["...", {"stat": "p99", "label": "p99"}]]}},
+              {"type": "metric", "x": 12, "y": 10, "width": 12, "height": 6, "properties": {"title": "Coverage problems", "view": "timeSeries", "stat": "Sum", "period": 300, "region": "${AWS::Region}", "yAxis": {"left": {"min": 0}}, "metrics": [["Kysira/Argus/${EnvName}", "UnscoredEvents", {"label": "unscored events"}], [".", "Degraded", {"label": "regex-only (degraded)"}]]}},
+            - ""
+          EcsWidgets: !If
+            - HasEcs
+            - !Sub |-
+              {"type": "metric", "x": 0, "y": 16, "width": 24, "height": 6, "properties": {"title": "Gateway CPU and memory (%)", "view": "timeSeries", "stat": "Average", "period": 300, "region": "${AWS::Region}", "yAxis": {"left": {"min": 0, "max": 100}}, "metrics": [["AWS/ECS", "CPUUtilization", "ClusterName", "${EcsCluster}", "ServiceName", "${EcsService}"], [".", "MemoryUtilization", ".", ".", ".", "."]]}},
+            - ""
+          AlbWidgets: !If
+            - HasAlb
+            - !Sub |-
+              {"type": "metric", "x": 0, "y": 22, "width": 12, "height": 6, "properties": {"title": "Response time through the gateway, app included (s)", "view": "timeSeries", "period": 300, "region": "${AWS::Region}", "yAxis": {"left": {"min": 0}}, "metrics": [["AWS/ApplicationELB", "TargetResponseTime", "TargetGroup", "${TargetGroup}", "LoadBalancer", "${LoadBalancer}", {"stat": "p50", "label": "p50"}], ["...", {"stat": "p95", "label": "p95"}]]}},
+              {"type": "metric", "x": 12, "y": 22, "width": 12, "height": 6, "properties": {"title": "Healthy gateway targets", "view": "timeSeries", "stat": "Minimum", "period": 60, "region": "${AWS::Region}", "yAxis": {"left": {"min": 0}}, "metrics": [["AWS/ApplicationELB", "HealthyHostCount", "TargetGroup", "${TargetGroup}", "LoadBalancer", "${LoadBalancer}"]]}},
+            - ""
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/kysira-argus-${EnvName}"

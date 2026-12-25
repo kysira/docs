@@ -1,0 +1,173 @@
+{
+  "duration": "24h",
+  "description": "Kysira Argus: traffic scored, attacks flagged or blocked, scoring latency, and traffic that passed unscored.",
+  "graphs": [
+    {
+      "title": "Requests scored",
+      "graphStyle": "number",
+      "query": "dataSource.name='Kysira Argus' argus_event='decision'\n| group n=count()\n| limit 1",
+      "options": {
+        "format": "commas"
+      },
+      "layout": {
+        "w": 12,
+        "h": 8,
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "title": "Would block (shadow mode)",
+      "graphStyle": "number",
+      "query": "dataSource.name='Kysira Argus' argus_event='decision' argus_action='shadow_kill'\n| group n=count()\n| limit 1",
+      "options": {
+        "format": "commas"
+      },
+      "layout": {
+        "w": 12,
+        "h": 8,
+        "x": 12,
+        "y": 0
+      }
+    },
+    {
+      "title": "Blocked (active mode)",
+      "graphStyle": "number",
+      "query": "dataSource.name='Kysira Argus' argus_event='decision' argus_action='active_kill'\n| group n=count()\n| limit 1",
+      "options": {
+        "format": "commas"
+      },
+      "layout": {
+        "w": 12,
+        "h": 8,
+        "x": 24,
+        "y": 0
+      }
+    },
+    {
+      "title": "Unscored-traffic events (should be 0)",
+      "graphStyle": "number",
+      "query": "dataSource.name='Kysira Argus' argus_event='problem'\n| group n=count()\n| limit 1",
+      "options": {
+        "format": "commas"
+      },
+      "layout": {
+        "w": 12,
+        "h": 8,
+        "x": 36,
+        "y": 0
+      }
+    },
+    {
+      "title": "Scoring latency p95",
+      "graphStyle": "number",
+      "query": "dataSource.name='Kysira Argus' argus_event='decision' argus_latency_ms=*\n| group p95=p95(argus_latency_ms)\n| limit 1",
+      "options": {
+        "format": "commas",
+        "suffix": " ms"
+      },
+      "layout": {
+        "w": 12,
+        "h": 8,
+        "x": 48,
+        "y": 0
+      }
+    },
+    {
+      "title": "Requests by outcome",
+      "graphStyle": "stacked_bar",
+      "query": "dataSource.name='Kysira Argus' argus_event='decision'\n| group n=count() by timestamp=timebucket('5 minutes'), argus_action\n| transpose argus_action on timestamp",
+      "xAxis": "time",
+      "yScale": "linear",
+      "layout": {
+        "w": 30,
+        "h": 14,
+        "x": 0,
+        "y": 8
+      }
+    },
+    {
+      "title": "Scoring latency (ms)",
+      "graphStyle": "line",
+      "query": "dataSource.name='Kysira Argus' argus_event='decision' argus_latency_ms=*\n| group p50=p50(argus_latency_ms), p95=p95(argus_latency_ms), p99=p99(argus_latency_ms) by timestamp=timebucket('5 minutes')",
+      "layout": {
+        "w": 30,
+        "h": 14,
+        "x": 30,
+        "y": 8
+      }
+    },
+    {
+      "title": "Flagged requests by detector",
+      "graphStyle": "donut",
+      "query": "dataSource.name='Kysira Argus' argus_event='decision'\n| filter argus_action in ('shadow_kill', 'active_kill')\n| group n=count() by argus_detector\n| sort -n\n| limit 10",
+      "dataLabelType": "VALUE",
+      "totalNumberConfig": {
+        "enabled": true
+      },
+      "layout": {
+        "w": 20,
+        "h": 14,
+        "x": 0,
+        "y": 22
+      }
+    },
+    {
+      "title": "Most-flagged paths",
+      "graphStyle": "table",
+      "query": "dataSource.name='Kysira Argus' argus_event='decision'\n| filter argus_action in ('shadow_kill', 'active_kill')\n| group hits=count() by argus_path, argus_detector\n| sort -hits\n| limit 20",
+      "layout": {
+        "w": 40,
+        "h": 14,
+        "x": 20,
+        "y": 22
+      }
+    },
+    {
+      "title": "Unscored-traffic events by cause",
+      "graphStyle": "stacked_bar",
+      "query": "dataSource.name='Kysira Argus' argus_event='problem'\n| group n=count() by timestamp=timebucket('5 minutes'), argus_problem\n| transpose argus_problem on timestamp",
+      "xAxis": "time",
+      "yScale": "linear",
+      "layout": {
+        "w": 30,
+        "h": 14,
+        "x": 0,
+        "y": 36
+      }
+    },
+    {
+      "title": "Regex-only (degraded) decisions",
+      "graphStyle": "table",
+      "query": "dataSource.name='Kysira Argus' argus_event='decision' argus_degraded=true\n| group n=count() by argus_degraded_reason\n| sort -n\n| limit 10",
+      "layout": {
+        "w": 15,
+        "h": 14,
+        "x": 30,
+        "y": 36
+      }
+    },
+    {
+      "title": "By environment and mode",
+      "graphStyle": "table",
+      "query": "dataSource.name='Kysira Argus' argus_event='decision'\n| group n=count() by argus_env, argus_mode\n| sort -n\n| limit 20",
+      "layout": {
+        "w": 15,
+        "h": 14,
+        "x": 45,
+        "y": 36
+      }
+    },
+    {
+      "title": "Latest flagged requests",
+      "graphStyle": "table",
+      "query": "dataSource.name='Kysira Argus' argus_event='decision'\n| filter argus_action in ('shadow_kill', 'active_kill')\n| sort -timestamp\n| limit 50\n| columns timestamp, argus_env, argus_action, argus_detector, argus_score, argus_method, argus_path",
+      "layout": {
+        "w": 60,
+        "h": 16,
+        "x": 0,
+        "y": 50
+      }
+    }
+  ]
+}

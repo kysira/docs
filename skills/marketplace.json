@@ -1,0 +1,24 @@
+{
+  "name": "kysira",
+  "owner": {
+    "name": "Kysira Corporation",
+    "url": "https://kysira.ai"
+  },
+  "metadata": {
+    "description": "Kysira agent skills for Argus."
+  },
+  "plugins": [
+    {
+      "name": "kysira",
+      "source": {
+        "source": "archive",
+        "url": "https://docs.kysira.ai/skills/downloads/kysira-plugin.zip",
+        "sha256": "fe67f4337129af5b54e70a11afec26710df6f52ed0a96e07ae11827a598f048c"
+      },
+      "description": "Install Argus on GCP or AWS (and Azure, experimental) with plan + confirm, verify any install, monitor it in CloudWatch or SentinelOne, and read insights from its decision logs.",
+      "version": "0.2.0",
+      "category": "security",
+      "homepage": "https://docs.kysira.ai/skills/"
+    }
+  ]
+}

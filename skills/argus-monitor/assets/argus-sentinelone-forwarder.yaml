@@ -1,0 +1,173 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Forwards Kysira Argus decisions from CloudWatch Logs to the SentinelOne Singularity Data Lake (HTTP Event
+  Collector). Sends selected fields only - never request bodies, headers, query strings or match reasons.
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: default
+    AllowedPattern: "[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?"
+  LogGroupName:
+    Type: String
+    Default: /ecs/kysira-gateway
+    Description: Log group Argus writes to (must exist, and have a free subscription-filter slot - AWS allows 2)
+  LogFormat:
+    Type: String
+    Default: json
+    AllowedValues: [json, text]
+    Description: json = kysira-ext-proc (ECS gateway, Envoy on EC2); text = kysira-nginx-auth-adapter
+  IngestUrl:
+    Type: String
+    AllowedPattern: "https://[A-Za-z0-9.-]+\\.sentinelone\\.net"
+    Description: Your region's ingest URL without a path, e.g. https://ingest.us1.sentinelone.net
+  TokenSecretArn:
+    Type: String
+    AllowedPattern: "arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+"
+    Description: ARN of a Secrets Manager secret whose plain-text value is a Singularity Data Lake Log Write Key
+  ForwardPassed:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: false = send only flagged requests and problems (less ingest; request totals and latency then cover flagged requests only)
+  AlarmTopicArn:
+    Type: String
+    Default: ""
+
+Conditions:
+  Json: !Equals [!Ref LogFormat, json]
+  HasTopic: !Not [!Equals [!Ref AlarmTopicArn, ""]]
+
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"]
+      Policies:
+        - PolicyName: read-ingest-key
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement: [{Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref TokenSecretArn}]
+
+  Forwarder:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "kysira-argus-${EnvName}-to-sentinelone"
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 30
+      MemorySize: 256
+      Role: !GetAtt Role.Arn
+      Environment:
+        Variables:
+          INGEST_URL: !Ref IngestUrl
+          TOKEN_SECRET_ARN: !Ref TokenSecretArn
+          ENV_NAME: !Ref EnvName
+          FORWARD_PASSED: !Ref ForwardPassed
+      Code:
+        ZipFile: |
+          import base64, gzip, json, os, re, urllib.request
+          import boto3
+
+          # Allow-list. Bodies, headers, query strings and match reasons are never sent.
+          KEEP = ("action", "score", "detector", "mode", "method", "path", "latency_ms", "age_ms", "sidecar_queue_ms",
+                  "sidecar_score_ms", "degraded", "degraded_reason", "body_capped", "threshold", "error")
+          PROBLEMS = ("inference error", "inference circuit open", "inference overloaded", "shadow scoring queue full")
+          TEXT = re.compile(r"score=(\S+) action=(\S+) latency=([\d.]+)(\S+) path=(.*) detector=(\S*) reason=")
+          UNIT = {"s": 1000, "ms": 1, "us": .001, "\u00b5s": .001}
+          PATH = ("/services/collector/event?isParsed=true&dataSource.name=Kysira%20Argus"
+                  "&dataSource.vendor=Kysira&dataSource.category=security")
+          _key = None
+
+          def parse(line):
+              """One Argus log line -> flat fields, or None if it is not a decision, a problem or a config line."""
+              if line.lstrip().startswith("{"):
+                  try:
+                      d = json.loads(line)
+                  except ValueError:
+                      return None
+                  msg = str(d.get("message", ""))
+                  kind = msg if msg in ("decision", "config") else "problem" if msg.startswith(PROBLEMS) else None
+              else:
+                  msg, m = line, TEXT.search(line)
+                  if m:
+                      s, act, n, unit, path, det = m.groups()
+                      kind = "decision"
+                      d = {"score": float(s), "action": act, "path": path, "detector": det,
+                           "latency_ms": round(float(n) * UNIT.get(unit, 1), 3)}
+                  else:
+                      d, kind = {}, "problem" if "inference error" in line else None
+              if not kind or (d.get("action") == "passed" and os.environ["FORWARD_PASSED"] != "true"):
+                  return None
+              out = {"argus_" + k: d[k] for k in KEEP if d.get(k) not in (None, "")}
+              if kind == "problem":
+                  out["argus_problem"] = next(p for p in PROBLEMS if p in msg)
+              return {"argus_event": kind, "argus_env": os.environ["ENV_NAME"], **out}
+
+          def send(body):
+              global _key
+              if not _key:
+                  _key = boto3.client("secretsmanager").get_secret_value(SecretId=os.environ["TOKEN_SECRET_ARN"])["SecretString"].strip()
+              req = urllib.request.Request(os.environ["INGEST_URL"] + PATH, gzip.compress(body),
+                  {"Authorization": "Bearer " + _key, "Content-Type": "application/json", "Content-Encoding": "gzip"})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      reply = json.loads(r.read() or b"{}")
+              except Exception:
+                  _key = None  # it may have been rotated: read it again on the retry
+                  raise
+              if reply.get("code", 0) != 0:  # the collector answers 200 even when it rejects a batch
+                  raise RuntimeError("SentinelOne rejected the batch: %s" % reply)
+
+          def handler(event, context):
+              data = json.loads(gzip.decompress(base64.b64decode(event["awslogs"]["data"])))
+              if data.get("messageType") != "DATA_MESSAGE":
+                  return 0
+              rows = [(e["timestamp"], parse(e["message"])) for e in data["logEvents"]]
+              rows = [{"time": t / 1000, "event": f} for t, f in rows if f]
+              if rows:
+                  send("\n".join(json.dumps(r) for r in rows).encode())
+              return len(rows)
+
+  Permission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Forwarder
+      Action: lambda:InvokeFunction
+      Principal: logs.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${LogGroupName}:*"
+
+  Subscription:
+    Type: AWS::Logs::SubscriptionFilter
+    DependsOn: Permission
+    Properties:
+      LogGroupName: !Ref LogGroupName
+      FilterName: !Sub "kysira-argus-${EnvName}-to-sentinelone"
+      DestinationArn: !GetAtt Forwarder.Arn
+      # the log group also holds Envoy and inference output, which is not forwarded
+      FilterPattern: !If [Json, '{ $.message = "*" }', '?"action=" ?"inference error"']
+
+  # A forwarder that stops is invisible in SentinelOne (it just looks quiet), so watch it from here.
+  ForwarderAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "kysira-argus-${EnvName}-sentinelone-forwarder"
+      AlarmDescription: Argus events are not reaching SentinelOne. See the forwarder function's log.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref Forwarder}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
+Outputs:
+  ForwarderName:
+    Value: !Ref Forwarder
